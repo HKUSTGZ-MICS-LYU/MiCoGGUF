@@ -112,6 +112,7 @@ def main() -> None:
     parser.add_argument("--calib-seq-len", type=int, default=256)
     parser.add_argument("--fq-backend", default="torch", choices=("torch", "ggml", "auto"))
     parser.add_argument("--ppl-chunks", type=int, default=24)
+    parser.add_argument("--warm-start", action="store_true", help="Warm-start MiCoGGUF with greedy_sens solution")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -213,9 +214,11 @@ def main() -> None:
         evaluator,
         dim_trans=dim_trans,
         n_inits=args.n_inits,
+        initial_method="orth",
         regressor="rf",
         ucb=True,
-        ucb_beta=0.25,
+        ucb_beta=0.5,
+        decay_ucb=True,
         num_samples=1000,
         seed=args.seed,
     )
@@ -224,11 +227,12 @@ def main() -> None:
         target="neg_kl",
         constr=args.constr,
         constr_value=budget,
-        seed_schemes=[greedy_coarse],
+        seed_schemes=[greedy_coarse] if args.warm_start else None,
         verbose=True,
     )
     mico_sec = time.time() - t0
-    print(f"MiCoGGUF search finished in {mico_sec:.1f}s (best neg_kl={mico_score:+.5f})")
+    mode_tag = "warm-start" if args.warm_start else "cold-start orth"
+    print(f"MiCoGGUF ({mode_tag}) search finished in {mico_sec:.1f}s (best neg_kl={mico_score:+.5f})")
 
     # Free GPU memory before running llama-perplexity / llama-bench
     del evaluator, hf_model

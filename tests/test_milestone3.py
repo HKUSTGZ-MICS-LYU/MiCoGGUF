@@ -187,3 +187,31 @@ def test_gguf_eval_and_searcher_end_to_end():
     assert len(g_scheme) == mmap.n_searchable
     assert evaluator.constr(g_scheme) <= target_lat + 1e-9
     assert len(sens) == tf.in_dim
+
+
+def test_orthogonal_grid_sample_and_adaptive_rf_hyperparams():
+    torch.manual_seed(0)
+    model = _TinyCausalLM(num_layers=4)
+    qtypes = ["Q2_K", "Q4_0", "Q4_K", "Q6_K", "Q8_0"]
+    mmap = build_model_map(model, linear_qtypes=qtypes, embed_qtypes=["Q4_K", "Q6_K", "Q8_0"])
+    proxy = _make_dummy_proxy(qtypes)
+    calib = [torch.randint(0, 256, (2, 16))]
+    evaluator = GGUFEval(model, mmap, calib, latency_proxy=proxy, pp_tokens=64, device="cpu")
+
+    # in_dim = 30 (> 20) triggers MiCo's adaptive RF depth/estimators regularization
+    id_tf = IdentityPerTensorTransform(mmap)
+    searcher = GGUFSearcher(evaluator, dim_trans=id_tf, n_inits=16, initial_method="orth", seed=42)
+    rf = searcher._build_rf_model(16)
+    assert rf.n_estimators == 250
+    assert rf.max_depth == 5
+
+    # Orthogonal grid probes should cover every dimension in disjoint drops from high
+    probes = searcher._grid_sample_orthogonal(10)
+    assert len(probes) == 10
+    high = [c[-1] for c in searcher.choices_by_dim]
+    perturbed_dims = set()
+    for p in probes:
+        diff = [i for i, (a, b) in enumerate(zip(p, high)) if a != b]
+        assert 1 <= len(diff) <= 4
+        perturbed_dims.update(diff)
+    assert len(perturbed_dims) == id_tf.in_dim
