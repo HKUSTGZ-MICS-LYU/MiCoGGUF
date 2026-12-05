@@ -454,3 +454,157 @@ def build_model_map_from_gguf(
         searchable=searchable,
         fixed=fixed,
     )
+
+
+def resolve_hf_model_dir(
+    hf_model_or_dir: str,
+    *,
+    local_files_only: bool = True,
+) -> "Path":
+    """Resolve a local HuggingFace model directory or cached HF repo ID to a ``Path``."""
+    from pathlib import Path
+
+    candidate = Path(hf_model_or_dir)
+    if candidate.is_dir():
+        return candidate.resolve()
+
+    from huggingface_hub import snapshot_download
+
+    resolved = snapshot_download(
+        repo_id=hf_model_or_dir,
+        local_files_only=local_files_only,
+    )
+    return Path(resolved).resolve()
+
+
+def _read_safetensors_shapes(model_dir: "Path") -> Dict[str, Tuple[int, ...]]:
+    """Read tensor shapes directly from safetensors headers without loading weights."""
+    import json
+    import struct
+
+    shapes: Dict[str, Tuple[int, ...]] = {}
+    st_files = sorted(model_dir.glob("*.safetensors"))
+    if not st_files:
+        raise FileNotFoundError(f"No .safetensors files found in {model_dir}")
+
+    for st_path in st_files:
+        with st_path.open("rb") as f:
+            header_len = struct.unpack("<Q", f.read(8))[0]
+            header = json.loads(f.read(header_len).decode("utf-8"))
+        for name, meta in header.items():
+            if name == "__metadata__":
+                continue
+            shapes[name] = tuple(int(d) for d in meta["shape"])
+    return shapes
+
+
+def build_model_map_from_hf_dir(
+    hf_model_or_dir: str,
+    linear_qtypes: Iterable[str] = DEFAULT_LINEAR_QTYPES,
+    embed_qtypes: Iterable[str] = DEFAULT_EMBED_QTYPES,
+    include_embedding: bool = True,
+    include_lm_head: bool = True,
+    local_files_only: bool = True,
+) -> GGUFModelMap:
+    """Build a ``GGUFModelMap`` directly from HF ``config.json`` + safetensors headers.
+
+    Loads zero weight bytes into RAM and requires no intermediate F16 ``.gguf`` file.
+    Matches the exact tensor set exported by ``llama.cpp/convert_hf_to_gguf.py``.
+    """
+    import json
+
+    model_dir = resolve_hf_model_dir(hf_model_or_dir, local_files_only=local_files_only)
+    cfg_path = model_dir / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    model_type = str(cfg.get("model_type", "unknown"))
+    num_layers = int(cfg.get("num_hidden_layers", 0))
+    tie_embeddings = bool(cfg.get("tie_word_embeddings", False))
+
+    st_shapes = _read_safetensors_shapes(model_dir)
+    has_output = "lm_head.weight" in st_shapes
+
+    lin_candidates = sort_qtypes_by_bpw(linear_qtypes)
+    emb_candidates = sort_qtypes_by_bpw(embed_qtypes)
+
+    searchable: List[GGUFTensorInfo] = []
+    fixed: List[FixedTensorInfo] = []
+
+    for param_name, shape in st_shapes.items():
+        gguf_name, role, layer_idx, is_searchable = hf_param_to_gguf(param_name)
+        if gguf_name is None:
+            continue
+
+        if not is_searchable:
+            fixed.append(FixedTensorInfo(param_name, gguf_name, shape, "F32"))
+            continue
+
+        if role == "token_embd":
+            if include_embedding:
+                legal = tuple(filter_legal_qtypes(shape, emb_candidates))
+                searchable.append(
+                    GGUFTensorInfo(
+                        hf_param_name=param_name,
+                        hf_module_name=param_name.rsplit(".", 1)[0],
+                        gguf_name=gguf_name,
+                        role=role,
+                        layer_idx=None,
+                        shape=shape,
+                        legal_qtypes=legal,
+                        is_tied_embedding=tie_embeddings and (not has_output),
+                    )
+                )
+            else:
+                fixed.append(FixedTensorInfo(param_name, gguf_name, shape, "F16"))
+        elif role == "output":
+            if include_lm_head:
+                legal = tuple(filter_legal_qtypes(shape, emb_candidates))
+                searchable.append(
+                    GGUFTensorInfo(
+                        hf_param_name=param_name,
+                        hf_module_name=param_name.rsplit(".", 1)[0],
+                        gguf_name=gguf_name,
+                        role=role,
+                        layer_idx=None,
+                        shape=shape,
+                        legal_qtypes=legal,
+                        is_tied_embedding=False,
+                    )
+                )
+            else:
+                fixed.append(FixedTensorInfo(param_name, gguf_name, shape, "F16"))
+        else:
+            legal = tuple(filter_legal_qtypes(shape, lin_candidates))
+            searchable.append(
+                GGUFTensorInfo(
+                    hf_param_name=param_name,
+                    hf_module_name=param_name.rsplit(".", 1)[0],
+                    gguf_name=gguf_name,
+                    role=role,
+                    layer_idx=layer_idx,
+                    shape=shape,
+                    legal_qtypes=legal,
+                    is_tied_embedding=False,
+                )
+            )
+
+    role_order = {r: idx for idx, r in enumerate(TRANSFORMER_LINEAR_ROLES)}
+
+    def _sort_key(info: GGUFTensorInfo):
+        if info.role == "token_embd":
+            return (0, -1, 0)
+        if info.role == "output":
+            return (2, 10**6, 0)
+        return (1, info.layer_idx if info.layer_idx is not None else 0, role_order.get(info.role, 99))
+
+    searchable.sort(key=_sort_key)
+    if num_layers == 0:
+        layer_indices = [t.layer_idx for t in searchable if t.layer_idx is not None]
+        num_layers = (max(layer_indices) + 1) if layer_indices else 0
+
+    return GGUFModelMap(
+        model_type=model_type,
+        num_layers=num_layers,
+        tie_word_embeddings=not has_output,
+        searchable=searchable,
+        fixed=fixed,
+    )

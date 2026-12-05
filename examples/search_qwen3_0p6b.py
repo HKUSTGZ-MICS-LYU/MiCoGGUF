@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""End-to-end MiCoGGUF search, export, and benchmark comparison on Qwen3-0.6B (CUDA0)."""
+"""End-to-end MiCoGGUF search, export, and benchmark comparison on Qwen3-0.6B (CUDA0).
+
+Storage-efficient by default:
+  - Skips writing a persistent F16 intermediate GGUF: searches and exports ``MiCoGGUF``
+    directly from HF safetensors.
+  - Evaluates each baseline GGUF one at a time and deletes it immediately after
+    collecting ``llama-bench`` + ``llama-perplexity`` metrics.
+  - Pass ``--keep-temp-ggufs`` and/or ``--keep-intermediate-f16`` to retain files.
+"""
 
 from __future__ import annotations
 
@@ -23,11 +31,11 @@ for _p in (str(_REPO_ROOT), str(_EXT_DIR)):
 from MiCoGGUF.cli import _load_wikitext2_calib
 from MiCoGGUF.dim_transform import BlockCoarseTransform, RoleInBlockGroupTransform
 from MiCoGGUF.evaluator import GGUFEval
-from MiCoGGUF.exporter import export_gguf
+from MiCoGGUF.exporter import convert_hf_to_f16_gguf, export_gguf, temporary_gguf
 from MiCoGGUF.profiler.bench_runner import find_llama_cpp_bin, run_llama_bench
 from MiCoGGUF.profiler.gguf_proxy import GGUFLatencyProxy
 from MiCoGGUF.searcher import GGUFSearcher, greedy_sensitivity_search
-from MiCoGGUF.tensor_map import build_model_map_from_gguf
+from MiCoGGUF.tensor_map import build_model_map_from_gguf, build_model_map_from_hf_dir
 
 _PPL_RE = re.compile(r"Final estimate:\s*PPL\s*=\s*([0-9.]+)")
 
@@ -93,10 +101,41 @@ def export_official_preset(base_gguf: Path, out_gguf: Path, preset: str) -> Path
     return out_gguf
 
 
+def _bench_and_ppl_row(
+    label: str,
+    gguf_path: Path,
+    wt2_test: Path,
+    *,
+    ngl: int,
+    ppl_chunks: int,
+) -> Dict[str, object]:
+    bench = run_llama_bench(gguf_path, pp_tokens=512, tg_tokens=128, n_gpu_layers=ngl, repetitions=3)
+    ppl = run_llama_perplexity(gguf_path, wt2_test, n_gpu_layers=ngl, ctx_size=512, chunks=ppl_chunks)
+    row = {
+        "label": label,
+        "size_mb": round(bench.file_bytes / 1e6, 2),
+        "pp512_ts": round(bench.pp_tok_per_sec, 1),
+        "tg128_ts": round(bench.tg_tok_per_sec, 1),
+        "tg_ms": round(bench.tg_ms_per_tok, 3),
+        "wt2_test_ppl": round(ppl, 4),
+    }
+    print(
+        f"  {label:16s} | size={row['size_mb']:6.1f} MB | "
+        f"pp512={row['pp512_ts']:7.1f} t/s | tg128={row['tg128_ts']:6.1f} t/s "
+        f"({row['tg_ms']:.3f} ms) | WT2-PPL={row['wt2_test_ppl']:.4f}"
+    )
+    return row
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="MiCoGGUF vs official GGUF on Qwen3-0.6B")
     parser.add_argument("--hf-model", default="Qwen/Qwen3-0.6B")
-    parser.add_argument("--base-gguf", type=Path, default=Path("ext/MiCoGGUF/output/qwen3-0.6b-f16.gguf"))
+    parser.add_argument(
+        "--base-gguf",
+        type=Path,
+        default=None,
+        help="Optional existing F16 GGUF (omitted = skip persistent F16 intermediate file)",
+    )
     parser.add_argument("--profile-csv", type=Path, default=Path("ext/MiCoGGUF/profiles/rtx3080_cuda0_qwen3_0p6b.csv"))
     parser.add_argument("--validation-json", type=Path, default=Path("ext/MiCoGGUF/profiles/qwen3_0p6b_proxy_validation.json"))
     parser.add_argument("--out-dir", type=Path, default=Path("ext/MiCoGGUF/output/qwen3_0p6b_exp"))
@@ -106,13 +145,16 @@ def main() -> None:
     parser.add_argument("--budget", type=float, default=None, help="Explicit constraint budget (overrides --target-preset)")
     parser.add_argument("--granularity", default="role", choices=("role", "block"))
     parser.add_argument("--n-groups", type=int, default=4)
-    parser.add_argument("--n-inits", type=int, default=14)
-    parser.add_argument("--n-iter", type=int, default=35)
+    parser.add_argument("--n-inits", type=int, default=18)
+    parser.add_argument("--n-iter", type=int, default=36)
     parser.add_argument("--calib-samples", type=int, default=24)
     parser.add_argument("--calib-seq-len", type=int, default=256)
     parser.add_argument("--fq-backend", default="torch", choices=("torch", "ggml", "auto"))
     parser.add_argument("--ppl-chunks", type=int, default=24)
     parser.add_argument("--warm-start", action="store_true", help="Warm-start MiCoGGUF with greedy_sens solution")
+    parser.add_argument("--skip-official-baselines", action="store_true", help="Skip official llama-quantize preset comparisons (zero F16 conversion)")
+    parser.add_argument("--keep-temp-ggufs", action="store_true", help="Keep temporary baseline & greedy GGUF files on disk")
+    parser.add_argument("--keep-intermediate-f16", action="store_true", help="Keep intermediate F16 GGUF if generated for official presets")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -120,9 +162,18 @@ def main() -> None:
 
     linear_qtypes = ["Q2_K", "Q3_K", "Q4_0", "Q4_K", "Q5_0", "Q5_K", "Q6_K", "Q8_0"]
     embed_qtypes = ["Q4_0", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
-    mmap = build_model_map_from_gguf(
-        str(args.base_gguf), linear_qtypes=linear_qtypes, embed_qtypes=embed_qtypes
-    )
+    use_existing_base = args.base_gguf is not None and args.base_gguf.is_file()
+    if use_existing_base:
+        mmap = build_model_map_from_gguf(
+            str(args.base_gguf), linear_qtypes=linear_qtypes, embed_qtypes=embed_qtypes
+        )
+    else:
+        mmap = build_model_map_from_hf_dir(
+            args.hf_model,
+            linear_qtypes=linear_qtypes,
+            embed_qtypes=embed_qtypes,
+            local_files_only=True,
+        )
 
     proxy = GGUFLatencyProxy.from_csv(args.profile_csv, backend=args.backend)
     if args.validation_json.is_file():
@@ -136,31 +187,49 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     wt2_test = ensure_wikitext2_test_file(args.out_dir / "wikitext2_test.txt")
 
-    # Prepare official presets for comparison
     ngl = 99 if args.backend.startswith("CUDA") else 0
     presets = ["Q3_K_M", "Q4_0", "Q4_K_M", "Q5_K_M", "Q6_K"]
-    preset_paths: Dict[str, Path] = {}
-    for p in presets:
-        preset_paths[p] = export_official_preset(
-            args.base_gguf, args.out_dir / f"qwen3-0.6b-official-{p.lower()}.gguf", p
-        )
-
-    # Determine budget from target preset if not explicitly provided
+    summary_rows: List[Dict[str, object]] = []
     budget = args.budget
-    if budget is None:
+
+    # Stream official preset baselines one at a time (and delete immediately unless --keep-temp-ggufs)
+    if not args.skip_official_baselines or budget is None:
         import gguf
 
-        ref_path = preset_paths[args.target_preset]
-        reader = gguf.GGUFReader(str(ref_path))
-        actual_types = {t.name: t.tensor_type.name for t in reader.tensors}
-        ref_scheme = [actual_types[t.gguf_name] for t in mmap.searchable]
-        if args.constr == "bpw":
-            budget = mmap.estimate_bpw(ref_scheme)
-        elif args.constr == "latency_tg":
-            budget = proxy.predict_model_ms(mmap, ref_scheme, batch_tokens=1)
-        elif args.constr == "latency_pp":
-            budget = proxy.predict_model_ms(mmap, ref_scheme, batch_tokens=512)
-        print(f"Derived {args.constr} budget from official {args.target_preset}: {budget:.4f}")
+        f16_path_target = (
+            args.base_gguf
+            if args.base_gguf is not None
+            else args.out_dir / "qwen3-0.6b-tmp-f16.gguf"
+        )
+        keep_f16 = use_existing_base or args.keep_intermediate_f16
+        with temporary_gguf(f16_path_target, keep=keep_f16) as f16_path:
+            if not f16_path.is_file():
+                print(f"Creating transient F16 GGUF for official presets ({f16_path}, keep={keep_f16})...")
+                convert_hf_to_f16_gguf(args.hf_model, f16_path, local_files_only=True)
+
+            presets_to_run = presets if not args.skip_official_baselines else [args.target_preset]
+            print("\n=== Evaluating official baselines (use-and-delete unless --keep-temp-ggufs) ===")
+            for p in presets_to_run:
+                preset_gguf = args.out_dir / f"qwen3-0.6b-official-{p.lower()}.gguf"
+                with temporary_gguf(preset_gguf, keep=args.keep_temp_ggufs) as p_path:
+                    export_official_preset(f16_path, p_path, p)
+                    if budget is None and p == args.target_preset:
+                        reader = gguf.GGUFReader(str(p_path))
+                        actual_types = {t.name: t.tensor_type.name for t in reader.tensors}
+                        ref_scheme = [actual_types[t.gguf_name] for t in mmap.searchable]
+                        if args.constr == "bpw":
+                            budget = mmap.estimate_bpw(ref_scheme)
+                        elif args.constr == "latency_tg":
+                            budget = proxy.predict_model_ms(mmap, ref_scheme, batch_tokens=1)
+                        elif args.constr == "latency_pp":
+                            budget = proxy.predict_model_ms(mmap, ref_scheme, batch_tokens=512)
+                        print(f"Derived {args.constr} budget from official {args.target_preset}: {budget:.4f}")
+                    if not args.skip_official_baselines:
+                        summary_rows.append(
+                            _bench_and_ppl_row(f"official_{p}", p_path, wt2_test, ngl=ngl, ppl_chunks=args.ppl_chunks)
+                        )
+
+    assert budget is not None, "Could not determine search budget"
 
     # Load HF model & WikiText-2 train calibration batches
     tokenizer = AutoTokenizer.from_pretrained(args.hf_model, local_files_only=True)
@@ -173,7 +242,7 @@ def main() -> None:
     )
     hf_model = AutoModelForCausalLM.from_pretrained(
         args.hf_model,
-        torch_dtype=torch.float16,
+        dtype=torch.float16,
         local_files_only=True,
     )
     evaluator = GGUFEval(
@@ -204,7 +273,6 @@ def main() -> None:
     )
     print(f"Greedy sensitivity baseline finished (neg_kl={greedy_score:+.5f})")
 
-    # Extract coarse representation of greedy_scheme to warm-start MiCoGGUF
     greedy_coarse = [None] * dim_trans.in_dim
     for t_idx, c_idx in enumerate(dim_trans.tensor_to_coarse):
         greedy_coarse[c_idx] = greedy_scheme[t_idx]
@@ -238,15 +306,42 @@ def main() -> None:
     del evaluator, hf_model
     torch.cuda.empty_cache()
 
-    mico_gguf = args.out_dir / f"qwen3-0.6b-micogguf-{args.constr}.gguf"
-    greedy_gguf = args.out_dir / f"qwen3-0.6b-greedy-{args.constr}.gguf"
-    export_gguf(args.base_gguf, mico_gguf, mmap, mico_scheme, verify=True)
-    export_gguf(args.base_gguf, greedy_gguf, mmap, greedy_scheme, verify=True)
+    # Export directly from HF safetensors (zero intermediate F16 GGUF!)
+    export_source = args.base_gguf if (use_existing_base and args.keep_intermediate_f16) else args.hf_model
 
-    # Save recipes
+    print("\n=== Evaluating Greedy & MiCoGGUF (direct HF-to-GGUF export) ===")
+    greedy_gguf = args.out_dir / f"qwen3-0.6b-greedy-{args.constr}.gguf"
+    with temporary_gguf(greedy_gguf, keep=args.keep_temp_ggufs) as g_path:
+        export_gguf(
+            export_source,
+            g_path,
+            mmap,
+            greedy_scheme,
+            keep_intermediate_f16=args.keep_intermediate_f16,
+            verify=True,
+        )
+        summary_rows.append(
+            _bench_and_ppl_row("greedy_sens", g_path, wt2_test, ngl=ngl, ppl_chunks=args.ppl_chunks)
+        )
+
+    # Always keep the winning MiCoGGUF output artifact
+    mico_gguf = args.out_dir / f"qwen3-0.6b-micogguf-{args.constr}.gguf"
+    export_gguf(
+        export_source,
+        mico_gguf,
+        mmap,
+        mico_scheme,
+        keep_intermediate_f16=args.keep_intermediate_f16,
+        verify=True,
+    )
+    summary_rows.append(
+        _bench_and_ppl_row("MiCoGGUF", mico_gguf, wt2_test, ngl=ngl, ppl_chunks=args.ppl_chunks)
+    )
+
     (args.out_dir / "micogguf_recipe.json").write_text(
         json.dumps(
             {
+                "hf_model": args.hf_model,
                 "constr": args.constr,
                 "budget": budget,
                 "score": mico_score,
@@ -258,31 +353,6 @@ def main() -> None:
         ),
         encoding="utf-8",
     )
-
-    # Evaluate all candidates on real llama-bench + llama-perplexity (WikiText-2 test)
-    eval_list: List[tuple] = [(f"official_{p}", preset_paths[p]) for p in presets]
-    eval_list.append(("greedy_sens", greedy_gguf))
-    eval_list.append(("MiCoGGUF", mico_gguf))
-
-    print("\n=== Final Comparison on Qwen3-0.6B (WikiText-2 test PPL + RTX 3080 llama-bench) ===")
-    summary_rows = []
-    for label, path in eval_list:
-        bench = run_llama_bench(path, pp_tokens=512, tg_tokens=128, n_gpu_layers=ngl, repetitions=3)
-        ppl = run_llama_perplexity(path, wt2_test, n_gpu_layers=ngl, ctx_size=512, chunks=args.ppl_chunks)
-        row = {
-            "label": label,
-            "size_mb": round(bench.file_bytes / 1e6, 2),
-            "pp512_ts": round(bench.pp_tok_per_sec, 1),
-            "tg128_ts": round(bench.tg_tok_per_sec, 1),
-            "tg_ms": round(bench.tg_ms_per_tok, 3),
-            "wt2_test_ppl": round(ppl, 4),
-        }
-        summary_rows.append(row)
-        print(
-            f"  {label:16s} | size={row['size_mb']:6.1f} MB | "
-            f"pp512={row['pp512_ts']:7.1f} t/s | tg128={row['tg128_ts']:6.1f} t/s "
-            f"({row['tg_ms']:.3f} ms) | WT2-PPL={row['wt2_test_ppl']:.4f}"
-        )
 
     out_summary = args.out_dir / "comparison_summary.json"
     out_summary.write_text(json.dumps(summary_rows, indent=2), encoding="utf-8")

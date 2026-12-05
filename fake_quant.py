@@ -278,13 +278,13 @@ class _GGMLBridge:
         self.lib.ggml_get_type_traits.argtypes = [ctypes.c_int]
         self.lib.ggml_get_type_traits.restype = ctypes.POINTER(_GGMLTypeTraits)
 
-    def quantize_and_dequantize(
+    def quantize_raw(
         self,
         weight_f32_np: np.ndarray,
         qtype: str,
         imatrix_np: Optional[np.ndarray] = None,
-    ) -> Tuple[np.ndarray, int]:
-        """Run exact ``ggml_quantize_chunk`` + ``to_float`` on a contiguous float32 array."""
+    ) -> np.ndarray:
+        """Run exact ``ggml_quantize_chunk`` and return raw quantized ``uint8`` bytes."""
         spec = get_quant_spec(qtype)
         arr = np.ascontiguousarray(weight_f32_np, dtype=np.float32)
         orig_shape = arr.shape
@@ -319,6 +319,19 @@ class _GGMLBridge:
                 f"ggml_quantize_chunk({spec.name}) wrote {written} bytes, "
                 f"expected {expected_bytes}"
             )
+        return dst
+
+    def quantize_and_dequantize(
+        self,
+        weight_f32_np: np.ndarray,
+        qtype: str,
+        imatrix_np: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, int]:
+        """Run exact ``ggml_quantize_chunk`` + ``to_float`` on a contiguous float32 array."""
+        spec = get_quant_spec(qtype)
+        arr = np.ascontiguousarray(weight_f32_np, dtype=np.float32)
+        orig_shape = arr.shape
+        dst = self.quantize_raw(arr, qtype, imatrix_np=imatrix_np)
 
         traits_ptr = self.lib.ggml_get_type_traits(spec.ggml_type_id)
         if not traits_ptr:
@@ -330,7 +343,7 @@ class _GGMLBridge:
             out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             arr.size,
         )
-        return out.reshape(orig_shape), written
+        return out.reshape(orig_shape), int(dst.nbytes)
 
 
 _CACHED_BRIDGES: Dict[str, _GGMLBridge] = {}

@@ -14,10 +14,10 @@ for _p in (str(_REPO_ROOT), str(_EXT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from MiCoGGUF.exporter import write_tensor_type_file
+from MiCoGGUF.exporter import temporary_gguf, write_tensor_type_file
 from MiCoGGUF.profiler.bench_runner import format_mul_mat_test_line
 from MiCoGGUF.profiler.gguf_proxy import GGUFLatencyProxy, OpLatencyRecord
-from MiCoGGUF.tensor_map import GGUFModelMap, GGUFTensorInfo
+from MiCoGGUF.tensor_map import GGUFModelMap, GGUFTensorInfo, build_model_map_from_hf_dir
 
 
 def _dummy_model_map() -> GGUFModelMap:
@@ -108,3 +108,39 @@ def test_saved_qwen3_profiles_and_validation_if_present():
     cuda_stats = data["backends"]["CUDA0"]
     assert cuda_stats["tg_mape_pct"] < 10.0
     assert cuda_stats["pp_mape_pct"] < 15.0
+
+
+def test_temporary_gguf_deletes_by_default_and_keeps_when_requested(tmp_path):
+    p_del = tmp_path / "transient.gguf"
+    with temporary_gguf(p_del, keep=False) as p:
+        p.write_bytes(b"gguf-bytes")
+        assert p.is_file()
+    assert not p_del.exists()
+
+    # Also deletes on exception when keep=False
+    p_err = tmp_path / "on_error.gguf"
+    with pytest.raises(RuntimeError):
+        with temporary_gguf(p_err, keep=False) as p:
+            p.write_bytes(b"gguf-bytes")
+            raise RuntimeError("boom")
+    assert not p_err.exists()
+
+    # Retains file when keep=True
+    p_keep = tmp_path / "retained.gguf"
+    with temporary_gguf(p_keep, keep=True) as p:
+        p.write_bytes(b"gguf-bytes")
+    assert p_keep.is_file()
+
+
+def test_build_model_map_from_hf_dir_qwen3_zero_weight_load():
+    try:
+        mmap = build_model_map_from_hf_dir("Qwen/Qwen3-0.6B", local_files_only=True)
+    except Exception:
+        pytest.skip("Qwen/Qwen3-0.6B not found in local HuggingFace cache")
+
+    assert mmap.model_type == "qwen3"
+    assert mmap.num_layers == 28
+    # Matches convert_hf_to_gguf.py exactly: 1 token_embd + 196 linears + 1 output = 198
+    assert mmap.n_searchable == 198
+    assert mmap.searchable[0].gguf_name == "token_embd.weight"
+    assert mmap.searchable[-1].gguf_name == "output.weight"

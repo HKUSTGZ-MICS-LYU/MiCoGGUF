@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Unified CLI for MiCoGGUF: profile, search, export, and verify."""
+"""Unified CLI for MiCoGGUF: profile, search, export, and verify.
+
+Defaults to zero-intermediate-F16 direct streaming export from HuggingFace
+safetensors; pass ``--base-gguf`` or ``--keep-intermediate-f16`` to retain/reuse
+an intermediate F16 ``.gguf``.
+"""
 
 from __future__ import annotations
 
@@ -26,13 +31,35 @@ from MiCoGGUF.profiler.bench_runner import profile_mul_mat_ops, run_llama_bench
 from MiCoGGUF.profiler.gguf_proxy import GGUFLatencyProxy
 from MiCoGGUF.qtypes import DEFAULT_EMBED_QTYPES, DEFAULT_LINEAR_QTYPES, TIER1_QTYPES
 from MiCoGGUF.searcher import GGUFSearcher, greedy_sensitivity_search
-from MiCoGGUF.tensor_map import build_model_map_from_gguf
+from MiCoGGUF.tensor_map import build_model_map_from_gguf, build_model_map_from_hf_dir
 
 
 def _parse_qtypes(raw: Optional[str], default: tuple) -> List[str]:
     if not raw:
         return list(default)
     return [x.strip() for x in raw.split(",") if x.strip()]
+
+
+def _load_model_map(
+    *,
+    hf_model: Optional[str],
+    base_gguf: Optional[str],
+    linear_qtypes,
+    embed_qtypes,
+    local_only: bool = True,
+):
+    if base_gguf and Path(base_gguf).is_file():
+        return build_model_map_from_gguf(
+            base_gguf, linear_qtypes=linear_qtypes, embed_qtypes=embed_qtypes
+        )
+    if hf_model:
+        return build_model_map_from_hf_dir(
+            hf_model,
+            linear_qtypes=linear_qtypes,
+            embed_qtypes=embed_qtypes,
+            local_files_only=local_only,
+        )
+    raise ValueError("Must specify either --hf-model or an existing --base-gguf")
 
 
 def _load_wikitext2_calib(
@@ -58,7 +85,13 @@ def _load_wikitext2_calib(
 
 def cmd_profile(args: argparse.Namespace) -> None:
     qtypes = _parse_qtypes(args.qtypes, TIER1_QTYPES)
-    mmap = build_model_map_from_gguf(args.base_gguf, linear_qtypes=qtypes, embed_qtypes=qtypes)
+    mmap = _load_model_map(
+        hf_model=args.hf_model,
+        base_gguf=args.base_gguf,
+        linear_qtypes=qtypes,
+        embed_qtypes=qtypes,
+        local_only=args.local_only,
+    )
     shapes = mmap.unique_linear_shapes()
     block_shapes = [s for s in shapes if s[0] < 65536]
     head_shapes = [s for s in shapes if s[0] >= 65536]
@@ -81,8 +114,12 @@ def cmd_search(args: argparse.Namespace) -> None:
 
     linear_qtypes = _parse_qtypes(args.linear_qtypes, DEFAULT_LINEAR_QTYPES)
     embed_qtypes = _parse_qtypes(args.embed_qtypes, DEFAULT_EMBED_QTYPES)
-    mmap = build_model_map_from_gguf(
-        args.base_gguf, linear_qtypes=linear_qtypes, embed_qtypes=embed_qtypes
+    mmap = _load_model_map(
+        hf_model=args.hf_model,
+        base_gguf=args.base_gguf,
+        linear_qtypes=linear_qtypes,
+        embed_qtypes=embed_qtypes,
+        local_only=args.local_only,
     )
 
     proxy = None
@@ -105,7 +142,7 @@ def cmd_search(args: argparse.Namespace) -> None:
     dtype = torch.float16 if torch.cuda.is_available() else torch.float32
     hf_model = AutoModelForCausalLM.from_pretrained(
         args.hf_model,
-        torch_dtype=dtype,
+        dtype=dtype,
         local_files_only=args.local_only,
     )
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -156,7 +193,7 @@ def cmd_search(args: argparse.Namespace) -> None:
     metrics = evaluator.eval_metrics(best_scheme)
     recipe = {
         "hf_model": args.hf_model,
-        "base_gguf": str(args.base_gguf),
+        "base_gguf": str(args.base_gguf) if args.base_gguf else None,
         "backend": args.backend,
         "method": args.method,
         "target": args.target,
@@ -176,12 +213,16 @@ def cmd_search(args: argparse.Namespace) -> None:
     print(f"Saved recipe to {out_json} (score={best_score:+.5f}, bpw={recipe['bpw']:.3f})")
 
     if args.export_gguf:
+        export_source = args.base_gguf if (args.base_gguf and Path(args.base_gguf).is_file()) else args.hf_model
         res = export_gguf(
-            args.base_gguf,
+            export_source,
             args.export_gguf,
             mmap,
             best_scheme,
             imatrix_path=args.imatrix,
+            keep_intermediate_f16=args.keep_intermediate_f16,
+            intermediate_f16_path=args.base_gguf,
+            local_files_only=args.local_only,
             verify=True,
         )
         print(
@@ -192,15 +233,26 @@ def cmd_search(args: argparse.Namespace) -> None:
 
 def cmd_export(args: argparse.Namespace) -> None:
     recipe = json.loads(Path(args.recipe).read_text(encoding="utf-8"))
-    base_gguf = args.base_gguf or recipe["base_gguf"]
+    hf_model = args.hf_model or recipe.get("hf_model")
+    base_gguf = args.base_gguf or recipe.get("base_gguf")
     scheme = recipe["scheme"]
-    mmap = build_model_map_from_gguf(base_gguf, linear_qtypes=TIER1_QTYPES, embed_qtypes=TIER1_QTYPES)
+    mmap = _load_model_map(
+        hf_model=hf_model,
+        base_gguf=base_gguf,
+        linear_qtypes=TIER1_QTYPES,
+        embed_qtypes=TIER1_QTYPES,
+        local_only=args.local_only,
+    )
+    source = base_gguf if (base_gguf and Path(base_gguf).is_file()) else hf_model
     res = export_gguf(
-        base_gguf,
+        source,
         args.out_gguf,
         mmap,
         scheme,
         imatrix_path=args.imatrix,
+        keep_intermediate_f16=args.keep_intermediate_f16,
+        intermediate_f16_path=base_gguf,
+        local_files_only=args.local_only,
         verify=True,
     )
     print(
@@ -212,9 +264,16 @@ def cmd_export(args: argparse.Namespace) -> None:
 
 def cmd_verify(args: argparse.Namespace) -> None:
     recipe = json.loads(Path(args.recipe).read_text(encoding="utf-8"))
-    base_gguf = args.base_gguf or recipe["base_gguf"]
+    hf_model = args.hf_model or recipe.get("hf_model")
+    base_gguf = args.base_gguf or recipe.get("base_gguf")
     scheme = recipe["scheme"]
-    mmap = build_model_map_from_gguf(base_gguf, linear_qtypes=TIER1_QTYPES, embed_qtypes=TIER1_QTYPES)
+    mmap = _load_model_map(
+        hf_model=hf_model,
+        base_gguf=base_gguf,
+        linear_qtypes=TIER1_QTYPES,
+        embed_qtypes=TIER1_QTYPES,
+        local_only=args.local_only,
+    )
     res = verify_gguf_types(args.gguf, mmap, scheme)
     print(
         f"Type verification: exact_match={res.exact_type_match} "
@@ -236,7 +295,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_prof = sub.add_parser("profile", help="Profile MUL_MAT operator latencies on target backend")
-    p_prof.add_argument("--base-gguf", required=True)
+    p_prof.add_argument("--hf-model", default=None, help="HF model ID or local dir (skips F16 GGUF)")
+    p_prof.add_argument("--base-gguf", default=None, help="Optional existing F16 GGUF")
+    p_prof.add_argument("--local-only", action="store_true")
     p_prof.add_argument("--backend", default="CUDA0")
     p_prof.add_argument("--pp", type=int, default=512)
     p_prof.add_argument("--qtypes", default=None)
@@ -245,7 +306,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_search = sub.add_parser("search", help="Search optimal mixed-precision GGUF recipe")
     p_search.add_argument("--hf-model", required=True)
-    p_search.add_argument("--base-gguf", required=True)
+    p_search.add_argument("--base-gguf", default=None, help="Optional existing F16 GGUF (omitted = zero-F16 direct export)")
     p_search.add_argument("--profile-csv", default=None)
     p_search.add_argument("--backend", default="CUDA0")
     p_search.add_argument("--tg-overhead-us", type=float, default=None)
@@ -259,8 +320,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--linear-qtypes", default=None)
     p_search.add_argument("--embed-qtypes", default=None)
     p_search.add_argument("--fq-backend", choices=("torch", "ggml", "auto"), default="torch")
-    p_search.add_argument("--n-inits", type=int, default=12)
-    p_search.add_argument("--n-iter", type=int, default=30)
+    p_search.add_argument("--n-inits", type=int, default=16)
+    p_search.add_argument("--n-iter", type=int, default=36)
     p_search.add_argument("--regressor", choices=("rf", "xgb"), default="rf")
     p_search.add_argument("--no-ucb", action="store_true")
     p_search.add_argument("--num-samples", type=int, default=1000)
@@ -271,6 +332,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--seed", type=int, default=42)
     p_search.add_argument("--local-only", action="store_true")
     p_search.add_argument("--imatrix", default=None)
+    p_search.add_argument("--keep-intermediate-f16", action="store_true", help="Write & keep intermediate F16 GGUF")
     p_search.add_argument("--out-recipe", required=True)
     p_search.add_argument("--export-gguf", default=None)
     p_search.set_defaults(func=cmd_search)
@@ -278,14 +340,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp = sub.add_parser("export", help="Export a saved JSON recipe to .gguf")
     p_exp.add_argument("--recipe", required=True)
     p_exp.add_argument("--out-gguf", required=True)
+    p_exp.add_argument("--hf-model", default=None)
     p_exp.add_argument("--base-gguf", default=None)
+    p_exp.add_argument("--local-only", action="store_true")
     p_exp.add_argument("--imatrix", default=None)
+    p_exp.add_argument("--keep-intermediate-f16", action="store_true", help="Write & keep intermediate F16 GGUF")
     p_exp.set_defaults(func=cmd_export)
 
     p_ver = sub.add_parser("verify", help="Verify exported .gguf against recipe and optionally bench")
     p_ver.add_argument("--recipe", required=True)
     p_ver.add_argument("--gguf", required=True)
+    p_ver.add_argument("--hf-model", default=None)
     p_ver.add_argument("--base-gguf", default=None)
+    p_ver.add_argument("--local-only", action="store_true")
     p_ver.add_argument("--bench", action="store_true")
     p_ver.add_argument("--backend", default="CUDA0")
     p_ver.add_argument("--pp", type=int, default=512)

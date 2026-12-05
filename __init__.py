@@ -7,7 +7,16 @@ from .dim_transform import (
     RoleInBlockGroupTransform,
 )
 from .evaluator import GGUFEval
-from .exporter import ExportVerifyResult, export_gguf, verify_gguf_types, write_tensor_type_file
+from .exporter import (
+    ExportVerifyResult,
+    convert_hf_to_f16_gguf,
+    export_gguf,
+    export_gguf_direct_from_hf,
+    find_llama_cpp_root,
+    temporary_gguf,
+    verify_gguf_types,
+    write_tensor_type_file,
+)
 from .fake_quant import GGUFWeightCache, fake_quantize, find_ggml_library
 from .profiler import (
     GGUFLatencyProxy,
@@ -36,7 +45,9 @@ from .tensor_map import (
     GGUFTensorInfo,
     build_model_map,
     build_model_map_from_gguf,
+    build_model_map_from_hf_dir,
     hf_param_to_gguf,
+    resolve_hf_model_dir,
 )
 
 __all__ = [
@@ -63,18 +74,24 @@ __all__ = [
     "SearchRecord",
     "build_model_map",
     "build_model_map_from_gguf",
+    "build_model_map_from_hf_dir",
+    "convert_hf_to_f16_gguf",
     "export_gguf",
+    "export_gguf_direct_from_hf",
     "fake_quantize",
     "filter_legal_qtypes",
     "find_ggml_library",
     "find_llama_cpp_bin",
+    "find_llama_cpp_root",
     "get_quant_spec",
     "greedy_sensitivity_search",
     "hf_param_to_gguf",
     "normalize_qtype",
     "profile_mul_mat_ops",
+    "resolve_hf_model_dir",
     "run_llama_bench",
     "sort_qtypes_by_bpw",
+    "temporary_gguf",
     "verify_gguf_types",
     "write_tensor_type_file",
 ]
