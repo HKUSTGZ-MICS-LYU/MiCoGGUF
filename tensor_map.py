@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import torch.nn as nn
@@ -460,10 +461,8 @@ def resolve_hf_model_dir(
     hf_model_or_dir: str,
     *,
     local_files_only: bool = True,
-) -> "Path":
+) -> Path:
     """Resolve a local HuggingFace model directory or cached HF repo ID to a ``Path``."""
-    from pathlib import Path
-
     candidate = Path(hf_model_or_dir)
     if candidate.is_dir():
         return candidate.resolve()
@@ -477,7 +476,7 @@ def resolve_hf_model_dir(
     return Path(resolved).resolve()
 
 
-def _read_safetensors_shapes(model_dir: "Path") -> Dict[str, Tuple[int, ...]]:
+def _read_safetensors_shapes(model_dir: Path) -> Dict[str, Tuple[int, ...]]:
     """Read tensor shapes directly from safetensors headers without loading weights."""
     import json
     import struct
